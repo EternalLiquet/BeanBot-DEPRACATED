@@ -187,6 +187,200 @@ public sealed class RoleMenuAdministrationService
                 menuId,
                 cancellationToken));
 
+    internal async Task<RoleMenuEditResult> EditAsync(
+        RoleMenuEditDraft draft,
+        RoleMenuEditRequest request,
+        ulong guildId,
+        ulong administratorId,
+        ulong botUserId,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        ArgumentNullException.ThrowIfNull(request);
+        var menuId = draft.MenuId;
+        var settings = await _roleMenuService.GetAsync(menuId, guildId, cancellationToken);
+        if (settings is null)
+        {
+            return new RoleMenuEditResult(
+                RoleMenuEditStatus.NotFound,
+                "That role menu was deleted or no longer exists in this server.");
+        }
+
+        if (settings.Id != menuId
+            || !RoleMenuSettingsParser.TryParse(settings, out var parsed, out _)
+            || parsed.GuildId != guildId)
+        {
+            return new RoleMenuEditResult(
+                RoleMenuEditStatus.InvalidStoredConfiguration,
+                "That saved role menu is invalid and cannot be edited safely. Use `/role-menu delete` to clean it up.");
+        }
+
+        if (draft.Snapshot is null || !draft.Snapshot.Matches(settings))
+        {
+            return new RoleMenuEditResult(
+                RoleMenuEditStatus.ValidationFailed,
+                "This menu changed since you opened the edit form. Run `/role-menu edit` again to review its current values.");
+        }
+
+        var requestOptions = CreateRequestOptions(cancellationToken);
+        var currentAdministrator = await _discord.GetGuildUserAsync(
+            guildId,
+            administratorId,
+            requestOptions);
+        var currentBot = await _discord.GetGuildUserAsync(guildId, botUserId, requestOptions);
+        if (currentAdministrator is null || currentBot is null)
+        {
+            return new RoleMenuEditResult(
+                RoleMenuEditStatus.ValidationFailed,
+                "I couldn't check the server's roles just now. Try again in a moment.");
+        }
+        if (!currentAdministrator.GuildPermissions.ManageRoles)
+        {
+            return new RoleMenuEditResult(
+                RoleMenuEditStatus.AuthorizationDenied,
+                "You need Manage Roles to edit this menu. Ask a server administrator for access.");
+        }
+
+        var title = request.Title?.Trim() ?? string.Empty;
+        var description = request.Description?.Trim() ?? string.Empty;
+        if (!TryParseAndValidateEdit(
+                request,
+                currentAdministrator,
+                currentBot,
+                title,
+                description,
+                out var selectionMode,
+                out _,
+                out var validationMessage))
+        {
+            return new RoleMenuEditResult(
+                currentAdministrator.GuildPermissions.ManageRoles
+                    ? RoleMenuEditStatus.ValidationFailed
+                    : RoleMenuEditStatus.AuthorizationDenied,
+                validationMessage);
+        }
+
+        var targetChannel = await _discord.GetGuildTextChannelAsync(
+            guildId,
+            parsed.ChannelId,
+            requestOptions);
+        if (targetChannel is null)
+        {
+            return new RoleMenuEditResult(
+                RoleMenuEditStatus.PanelUnavailable,
+                "The saved target channel is missing or is no longer a normal text channel. The menu was not changed.");
+        }
+
+        var channelPermissionFailure = GetChannelPermissionFailure(currentBot, targetChannel);
+        if (channelPermissionFailure is not null)
+        {
+            return new RoleMenuEditResult(
+                RoleMenuEditStatus.ValidationFailed,
+                channelPermissionFailure.Replace("published", "updated", StringComparison.Ordinal));
+        }
+
+        var panelLookup = await _discord.ReadDeletionPanelAsync(
+            guildId,
+            menuId,
+            parsed.ChannelId,
+            parsed.MessageId,
+            cancellationToken);
+        if (!IsExpectedPanel(panelLookup, guildId, parsed.ChannelId, parsed.MessageId, botUserId))
+        {
+            return new RoleMenuEditResult(
+                RoleMenuEditStatus.PanelUnavailable,
+                "I couldn't find the original panel. Check the message, or open `/role-menu delete` to review this menu.");
+        }
+
+        var replacement = new RoleMenuSettings(
+            settings.Id,
+            settings.GuildId,
+            settings.ChannelId,
+            settings.MessageId,
+            title,
+            description,
+            request.RoleIds!.Select(roleId => roleId.ToString(CultureInfo.InvariantCulture)),
+            selectionMode)
+        {
+            CreatedAtUtc = settings.CreatedAtUtc
+        };
+        var commit = await RoleMenuEditWorkflow.ExecuteAsync(
+            replacement,
+            new RoleMenuEditCommitOperations(
+                (candidate, operationToken) =>
+                    _roleMenuService.UpsertAsync(candidate, operationToken),
+                (candidate, operationToken) => _discord.UpdatePanelAsync(
+                    guildId,
+                    menuId,
+                    parsed.ChannelId,
+                    parsed.MessageId,
+                    botUserId,
+                    candidate,
+                    operationToken),
+                () => _roleMenuService.IsShuttingDown),
+            cancellationToken);
+        LogEditFailures(menuId, commit.Failures);
+        return commit.Status switch
+        {
+            RoleMenuEditCommitStatus.Updated => new RoleMenuEditResult(
+                RoleMenuEditStatus.Updated,
+                "I updated the role menu."),
+            RoleMenuEditCommitStatus.PersistenceOutcomeUnknown => new RoleMenuEditResult(
+                RoleMenuEditStatus.PersistenceOutcomeUnknown,
+                "I couldn't confirm whether your changes were saved. Open `/role-menu edit` and check the current settings before trying again."),
+            RoleMenuEditCommitStatus.PanelMissing => new RoleMenuEditResult(
+                RoleMenuEditStatus.PanelUpdateFailed,
+                "I saved your changes, but the menu message is gone. Use `/role-menu delete` to review its saved settings."),
+            RoleMenuEditCommitStatus.PanelUnexpected => new RoleMenuEditResult(
+                RoleMenuEditStatus.PanelUpdateFailed,
+                "I saved your changes, but the message no longer matches this menu. Check the original message and review the menu with `/role-menu delete`."),
+            RoleMenuEditCommitStatus.PanelOutcomeUnknown => new RoleMenuEditResult(
+                RoleMenuEditStatus.PanelOutcomeUnknown,
+                "I saved your changes, but I couldn't confirm the message updated. Check the original message. If it still shows the old settings, run `/role-menu edit` again."),
+            _ => throw new InvalidOperationException("Unknown role-menu edit result.")
+        };
+    }
+
+    private static bool IsExpectedPanel(
+        RoleMenuPanelLookupResult lookup,
+        ulong guildId,
+        ulong channelId,
+        ulong messageId,
+        ulong botUserId)
+        => lookup.Status == RoleMenuPanelLookupStatus.Found
+           && lookup.Panel is
+           {
+               HasManageButton: true
+           } panel
+           && panel.GuildId == guildId
+           && panel.ChannelId == channelId
+           && panel.MessageId == messageId
+           && panel.AuthorId == botUserId;
+
+    private void LogEditFailures(
+        ObjectId menuId,
+        IReadOnlyCollection<RoleMenuEditFailure> failures)
+    {
+        foreach (var failure in failures)
+        {
+            switch (failure.Phase)
+            {
+                case RoleMenuEditFailurePhase.Persistence:
+                    BeanBotLog.RoleMenuEditPersistenceFailed(
+                        _logger,
+                        menuId.ToString(),
+                        failure.Exception);
+                    break;
+                case RoleMenuEditFailurePhase.PanelUpdate:
+                    BeanBotLog.RoleMenuEditPanelUpdateFailed(
+                        _logger,
+                        menuId.ToString(),
+                        failure.Exception);
+                    break;
+            }
+        }
+    }
+
     internal async Task<RoleMenuDeletionResult> DeleteAsync(
         ObjectId menuId,
         ulong guildId,
@@ -391,7 +585,7 @@ public sealed class RoleMenuAdministrationService
                     messageId,
                     cancellationToken),
             (panel, cancellationToken) => _discord.DeleteDeletionPanelAsync(
-                    guildId,
+                guildId,
                 menuId,
                 panel,
                 cancellationToken),
@@ -427,3 +621,26 @@ internal sealed record RoleMenuPreviewResult(
     string Content,
     RoleMenuDraft? Draft = null,
     IReadOnlyCollection<RoleMenuRoleSnapshot>? Roles = null);
+
+internal sealed record RoleMenuEditRequest(
+    string Title,
+    string? Description,
+    string SelectionMode,
+    IReadOnlyCollection<ulong>? RoleIds);
+
+internal enum RoleMenuEditStatus
+{
+    Updated,
+    NotFound,
+    InvalidStoredConfiguration,
+    AuthorizationDenied,
+    ValidationFailed,
+    PanelUnavailable,
+    PersistenceOutcomeUnknown,
+    PanelUpdateFailed,
+    PanelOutcomeUnknown
+}
+
+internal sealed record RoleMenuEditResult(
+    RoleMenuEditStatus Status,
+    string Content);
